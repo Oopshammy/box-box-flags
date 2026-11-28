@@ -1,0 +1,181 @@
+"""
+Flagsmith Feature Flag & Experimentation Engine for Box Box Flags.
+Wraps Flagsmith(environment_key=os.getenv("FLAGSMITH_ENV_KEY")) to evaluate
+live race-control flags per simulated lap and track strategy wins.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional
+
+from flagsmith import Flagsmith
+
+
+@dataclass
+class RaceControlFlags:
+    fia_safety_car_override: bool = False
+    weather_chaos_override: bool = False
+    weather_chaos_payload: Dict[str, Any] = field(default_factory=dict)
+    ai_pit_wall_strategy: str = "aggressive_undercut"
+    pit_crew_aggression_mode: str = "SAFE_STOP_2_9S"
+    source: str = "default"  # "flagsmith" or "default"
+
+    @property
+    def pit_loss_seconds(self) -> float:
+        base_transit = 11.5 if self.fia_safety_car_override else 22.0
+        crew_delta = -0.8 if self.pit_crew_aggression_mode == "HIGH_RISK_2_1S" else 0.0
+        return round(base_transit + crew_delta, 2)
+
+    @property
+    def rain_intensity(self) -> str:
+        if not self.weather_chaos_override:
+            return "dry"
+        return str(self.weather_chaos_payload.get("intensity", "heavy"))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "fia_safety_car_override": self.fia_safety_car_override,
+            "weather_chaos_override": self.weather_chaos_override,
+            "weather_chaos_intensity": self.rain_intensity,
+            "weather_chaos_payload": self.weather_chaos_payload,
+            "ai_pit_wall_strategy": self.ai_pit_wall_strategy,
+            "pit_crew_aggression_mode": self.pit_crew_aggression_mode,
+            "pit_loss_seconds": self.pit_loss_seconds,
+            "source": self.source,
+        }
+
+
+class FlagsmithEngine:
+    """Wrapper around Flagsmith Python SDK with graceful offline/unconfigured fallback."""
+
+    def __init__(self, environment_key: Optional[str] = None) -> None:
+        self.environment_key = (environment_key or os.getenv("FLAGSMITH_ENV_KEY", "")).strip()
+        self._client: Optional[Flagsmith] = None
+        if self.environment_key and self.environment_key != "your_flagsmith_environment_key_here":
+            try:
+                self._client = Flagsmith(environment_key=self.environment_key)
+            except Exception:
+                self._client = None
+
+    @property
+    def is_live(self) -> bool:
+        return self._client is not None
+
+    def get_lap_flags(
+        self,
+        session_id: str,
+        local_overrides: Optional[Dict[str, Any]] = None,
+    ) -> RaceControlFlags:
+        """
+        Call flagsmith.get_identity_flags(identifier=session_id) on every simulated lap
+        to read race control, weather chaos, A/B pit-wall strategy, and pit crew mode.
+        """
+        overrides = local_overrides or {}
+
+        if self._client is not None:
+            try:
+                flags = self._client.get_identity_flags(identifier=str(session_id))
+
+                safety_car = bool(flags.is_feature_enabled("fia_safety_car_override"))
+                weather_enabled = bool(flags.is_feature_enabled("weather_chaos_override"))
+                raw_weather_val = flags.get_feature_value("weather_chaos_override")
+                weather_payload = self._parse_json_value(raw_weather_val)
+
+                strategy_val = flags.get_feature_value("ai_pit_wall_strategy")
+                strategy = (
+                    str(strategy_val)
+                    if strategy_val in {"aggressive_undercut", "tire_whisperer_overcut"}
+                    else "aggressive_undercut"
+                )
+
+                crew_val = flags.get_feature_value("pit_crew_aggression_mode")
+                crew_mode = (
+                    str(crew_val)
+                    if crew_val in {"HIGH_RISK_2_1S", "SAFE_STOP_2_9S"}
+                    else "SAFE_STOP_2_9S"
+                )
+
+                result = RaceControlFlags(
+                    fia_safety_car_override=safety_car,
+                    weather_chaos_override=weather_enabled,
+                    weather_chaos_payload=weather_payload,
+                    ai_pit_wall_strategy=strategy,
+                    pit_crew_aggression_mode=crew_mode,
+                    source="flagsmith",
+                )
+                return self._apply_local_overrides(result, overrides)
+            except Exception:
+                pass
+
+        default_flags = RaceControlFlags(source="default")
+        return self._apply_local_overrides(default_flags, overrides)
+
+    def track_strategy_win(
+        self,
+        session_id: str,
+        time_saved_seconds: float = 0.0,
+        strategy_variant: str = "aggressive_undercut",
+    ) -> bool:
+        """
+        Report a strategy win to Flagsmith via flagsmith.track_event(...) when the
+        simulated race beats the driver's real OpenF1 historical total race time.
+        """
+        if self._client is None:
+            return False
+
+        try:
+            track_fn = getattr(self._client, "track_event", None)
+            if callable(track_fn):
+                track_fn(
+                    event_name="strategy_win",
+                    user_id=str(session_id),
+                    metadata={
+                        "time_saved_seconds": round(time_saved_seconds, 3),
+                        "ai_pit_wall_strategy": strategy_variant,
+                    },
+                )
+                return True
+        except TypeError:
+            # Support alternative SDK signature if positional/keyword args differ
+            try:
+                self._client.track_event("strategy_win", str(session_id))
+                return True
+            except Exception:
+                return False
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _parse_json_value(raw_val: Any) -> Dict[str, Any]:
+        if isinstance(raw_val, dict):
+            return raw_val
+        if isinstance(raw_val, str) and raw_val.strip():
+            try:
+                parsed = json.loads(raw_val)
+                if isinstance(parsed, dict):
+                    return parsed
+                return {"value": parsed}
+            except json.JSONDecodeError:
+                return {"intensity": raw_val.strip()}
+        return {}
+
+    @staticmethod
+    def _apply_local_overrides(
+        flags: RaceControlFlags,
+        overrides: Dict[str, Any],
+    ) -> RaceControlFlags:
+        if "fia_safety_car_override" in overrides and overrides["fia_safety_car_override"] is not None:
+            flags.fia_safety_car_override = bool(overrides["fia_safety_car_override"])
+        if "weather_chaos_override" in overrides and overrides["weather_chaos_override"] is not None:
+            flags.weather_chaos_override = bool(overrides["weather_chaos_override"])
+        if "weather_chaos_payload" in overrides and isinstance(overrides["weather_chaos_payload"], dict):
+            flags.weather_chaos_payload = overrides["weather_chaos_payload"]
+        if "ai_pit_wall_strategy" in overrides and overrides["ai_pit_wall_strategy"]:
+            flags.ai_pit_wall_strategy = str(overrides["ai_pit_wall_strategy"])
+        if "pit_crew_aggression_mode" in overrides and overrides["pit_crew_aggression_mode"]:
+            flags.pit_crew_aggression_mode = str(overrides["pit_crew_aggression_mode"])
+        return flags
