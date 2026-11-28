@@ -16,6 +16,7 @@ from google.genai import types
 
 
 MODEL_ID = "models/gemini-2.5-flash"
+FALLBACK_MODEL_ID = "models/gemini-3.8-flash"
 
 
 @dataclass
@@ -91,16 +92,24 @@ class RaceEngineer:
         )
 
         try:
-            response = self._client.models.generate_content(
-                model=MODEL_ID,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.25,
-                    max_output_tokens=140,
-                    response_mime_type="application/json",
-                ),
-            )
-            raw_text = (response.text or "").strip()
+            response = None
+            for model_name in (MODEL_ID, FALLBACK_MODEL_ID):
+                try:
+                    response = self._client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            temperature=0.25,
+                            max_output_tokens=140,
+                            response_mime_type="application/json",
+                        ),
+                    )
+                    break
+                except Exception as model_err:
+                    if model_name == MODEL_ID and "NOT_FOUND" in str(model_err):
+                        continue
+                    raise
+            raw_text = (response.text or "").strip() if response is not None else ""
             data = json.loads(raw_text)
             call_str = str(data.get("call", "STAY OUT")).upper()
             if "BOX" in call_str:
