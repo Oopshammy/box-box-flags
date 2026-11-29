@@ -33,9 +33,13 @@ class RaceEngineer:
     def __init__(self, api_key: Optional[str] = None) -> None:
         self.api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         self._client: Optional[genai.Client] = None
+        self._active_model: str = MODEL_ID
         if self.api_key and self.api_key != "your_gemini_api_key_here":
             try:
-                self._client = genai.Client(api_key=self.api_key)
+                self._client = genai.Client(
+                    api_key=self.api_key,
+                    http_options=types.HttpOptions(timeout=6000),
+                )
             except Exception:
                 self._client = None
 
@@ -53,6 +57,7 @@ class RaceEngineer:
         flags: Dict[str, Any],
         driver_acronym: str = "DRV",
         circuit_name: str = "Circuit",
+        use_llm: bool = True,
     ) -> RadioCall:
         """
         Generate a concise F1 race engineer radio call based on live telemetry and Flagsmith flags.
@@ -63,7 +68,7 @@ class RaceEngineer:
         strategy_variant = str(flags.get("ai_pit_wall_strategy", "aggressive_undercut"))
         pit_crew_mode = str(flags.get("pit_crew_aggression_mode", "SAFE_STOP_2_9S"))
 
-        if self._client is None:
+        if self._client is None or not use_llm:
             return self._fallback_call(
                 current_lap=current_lap,
                 total_laps=total_laps,
@@ -93,7 +98,12 @@ class RaceEngineer:
 
         try:
             response = None
-            for model_name in (MODEL_ID, FALLBACK_MODEL_ID):
+            models_to_try = (
+                (self._active_model,)
+                if self._active_model == FALLBACK_MODEL_ID
+                else (MODEL_ID, FALLBACK_MODEL_ID)
+            )
+            for model_name in models_to_try:
                 try:
                     response = self._client.models.generate_content(
                         model=model_name,
@@ -104,9 +114,11 @@ class RaceEngineer:
                             response_mime_type="application/json",
                         ),
                     )
+                    self._active_model = model_name
                     break
                 except Exception as model_err:
                     if model_name == MODEL_ID and "NOT_FOUND" in str(model_err):
+                        self._active_model = FALLBACK_MODEL_ID
                         continue
                     raise
             raw_text = (response.text or "").strip() if response is not None else ""

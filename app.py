@@ -518,7 +518,15 @@ def advance_laps(
         do_pit = pit_on_first and (step_i == 0)
         chosen_comp = pit_compound
 
-        # Query Gemini Race Engineer on current lap (before advancing or every lap)
+        flag_changed = prev_snapshot is not None and prev_snapshot != curr_snapshot
+        is_key_lap = (
+            num_laps == 1
+            or step_i == 0
+            or flag_changed
+            or lap_info["lap_number"] % 5 == 0
+            or idx == len(laps) - 1
+        )
+        # Query Gemini Race Engineer (live LLM on single-lap steps & key burst laps)
         current_delta = st.session_state.sim_cum_time - st.session_state.real_cum_time
         radio = gemini_engineer.get_radio_call(
             current_lap=lap_info["lap_number"],
@@ -529,6 +537,7 @@ def advance_laps(
             flags=lap_flags.to_dict(),
             driver_acronym=str(selected_driver.get("name_acronym", "DRV")),
             circuit_name=str(selected_session.get("circuit_short_name", "Circuit")),
+            use_llm=is_key_lap,
         )
 
         if auto_ai_pit and not do_pit and radio.call == "BOX BOX":

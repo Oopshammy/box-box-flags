@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +27,7 @@ class OpenF1Client:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._last_request_ts: float = 0.0
         self._memory_cache: Dict[str, Any] = {}
+        self._http = requests.Session()
         self.last_source: str = "live"  # "live", "cache", or "fallback"
 
     def _cache_path(self, endpoint: str, params: Dict[str, Any]) -> Path:
@@ -63,35 +65,38 @@ class OpenF1Client:
         for attempt in range(2):
             try:
                 self._respect_rate_limit()
-                resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
+                resp = self._http.get(url, params=params, timeout=REQUEST_TIMEOUT)
                 if resp.status_code == 429:
-                    time.sleep(1.2 * (attempt + 1))
+                    time.sleep(0.8 * (attempt + 1))
                     continue
+                if resp.status_code in (400, 404):
+                    self._memory_cache[cache_key] = []
+                    return []
                 resp.raise_for_status()
                 payload = resp.json()
-                if isinstance(payload, list) and len(payload) > 0:
+                if isinstance(payload, list):
                     self._memory_cache[cache_key] = payload
-                    try:
-                        cache_file.write_text(json.dumps(payload), encoding="utf-8")
-                    except OSError:
-                        pass
+                    if len(payload) > 0:
+                        try:
+                            cache_file.write_text(json.dumps(payload), encoding="utf-8")
+                        except OSError:
+                            pass
                     self.last_source = "live"
                     return payload
                 return []
             except (requests.RequestException, ValueError):
-                if attempt == 0:
-                    time.sleep(0.5)
-                    continue
                 return None
         return None
 
     def get_race_sessions(self, preferred_year: int = 2026) -> List[Dict[str, Any]]:
-        """Fetch race sessions for preferred_year (2026), falling back to 2025, then local fallback."""
+        """Fetch completed race sessions for preferred_year (2026), falling back to 2025, then local fallback."""
+        now_iso = datetime.now(timezone.utc).isoformat()
         for year in (preferred_year, 2025):
             data = self._get("sessions", {"session_type": "Race", "year": year})
             if data:
-                # Sort most recent first
-                return sorted(data, key=lambda s: s.get("date_start", ""), reverse=True)
+                completed = [s for s in data if str(s.get("date_start", "")) <= now_iso]
+                candidates = completed if completed else data
+                return sorted(candidates, key=lambda s: s.get("date_start", ""), reverse=True)
 
         self.last_source = "fallback"
         return _FALLBACK_SESSIONS
