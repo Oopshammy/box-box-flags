@@ -40,14 +40,29 @@ class RaceControlFlags:
     @property
     def rain_intensity(self) -> str:
         if not self.weather_chaos_override:
-            return "dry"
-        return str(self.weather_chaos_payload.get("intensity", "heavy"))
+            return "DRY"
+        return str(
+            self.weather_chaos_payload.get("condition")
+            or self.weather_chaos_payload.get("intensity")
+            or "HEAVY_RAIN"
+        )
+
+    @property
+    def override_track_temp(self) -> Optional[float]:
+        if not self.weather_chaos_override:
+            return None
+        val = self.weather_chaos_payload.get("track_temp")
+        try:
+            return float(val) if val is not None else None
+        except (TypeError, ValueError):
+            return None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "fia_safety_car_override": self.fia_safety_car_override,
             "weather_chaos_override": self.weather_chaos_override,
             "weather_chaos_intensity": self.rain_intensity,
+            "weather_chaos_track_temp": self.override_track_temp,
             "weather_chaos_payload": self.weather_chaos_payload,
             "ai_pit_wall_strategy": self.ai_pit_wall_strategy,
             "pit_crew_aggression_mode": self.pit_crew_aggression_mode,
@@ -61,6 +76,7 @@ class FlagsmithEngine:
 
     def __init__(self, environment_key: Optional[str] = None) -> None:
         self.environment_key = (environment_key or os.getenv("FLAGSMITH_ENV_KEY", "")).strip()
+        self.last_error: Optional[str] = None
         self._client: Optional[Flagsmith] = self._make_client(self.environment_key)
         self._flag_clients: Dict[str, Flagsmith] = {}
 
@@ -69,6 +85,12 @@ class FlagsmithEngine:
             client = self._make_client(key)
             if client is not None:
                 self._flag_clients[flag_name] = client
+
+        if not self.is_live:
+            self.last_error = (
+                "FLAGSMITH_ENV_KEY is missing or placeholder. Set a valid Flagsmith Server-side "
+                "Environment Key (ser.*) in .env or environment variables."
+            )
 
     @staticmethod
     def _make_client(key: str) -> Optional[Flagsmith]:
@@ -113,14 +135,15 @@ class FlagsmithEngine:
         eval_cache: Dict[int, Any] = {}
         result = RaceControlFlags(source="flagsmith")
         any_live = False
+        errors: list[str] = []
 
         try:
             sc_flags = self._get_flags_for_feature("fia_safety_car_override", session_id, eval_cache)
             if sc_flags is not None:
                 result.fia_safety_car_override = bool(sc_flags.is_feature_enabled("fia_safety_car_override"))
                 any_live = True
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"fia_safety_car_override: {exc}")
 
         try:
             wx_flags = self._get_flags_for_feature("weather_chaos_override", session_id, eval_cache)
@@ -129,8 +152,8 @@ class FlagsmithEngine:
                 raw_weather_val = wx_flags.get_feature_value("weather_chaos_override")
                 result.weather_chaos_payload = self._parse_json_value(raw_weather_val)
                 any_live = True
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"weather_chaos_override: {exc}")
 
         try:
             strat_flags = self._get_flags_for_feature("ai_pit_wall_strategy", session_id, eval_cache)
@@ -139,8 +162,8 @@ class FlagsmithEngine:
                 if strategy_val in {"aggressive_undercut", "tire_whisperer_overcut"}:
                     result.ai_pit_wall_strategy = str(strategy_val)
                 any_live = True
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"ai_pit_wall_strategy: {exc}")
 
         try:
             crew_flags = self._get_flags_for_feature("pit_crew_aggression_mode", session_id, eval_cache)
@@ -149,11 +172,12 @@ class FlagsmithEngine:
                 if crew_val in {"HIGH_RISK_2_1S", "SAFE_STOP_2_9S"}:
                     result.pit_crew_aggression_mode = str(crew_val)
                 any_live = True
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"pit_crew_aggression_mode: {exc}")
 
         if not any_live:
             result.source = "default"
+        self.last_error = "; ".join(errors) if errors else None
 
         return self._apply_local_overrides(result, overrides)
 

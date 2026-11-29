@@ -189,9 +189,10 @@ def simulate_single_lap(
         active_age = 0
         pit_event = True
         pit_loss = flags.pit_loss_seconds
-        if flags.pit_crew_aggression_mode == "HIGH_RISK_2_1S" and rng.random() < 0.10:
-            pit_loss += 3.2
-            pit_note = "Slow wheel gun (+3.2s)"
+        error_prob = 0.15 if flags.pit_crew_aggression_mode == "HIGH_RISK_2_1S" else 0.01
+        if rng.random() < error_prob:
+            pit_loss += 4.5
+            pit_note = f"Wheel-gun error (+4.5s, {flags.pit_crew_aggression_mode})"
 
     # Base lap time around circuit median
     base = median_lap + COMPOUND_PACE_DELTA.get(active_compound, 0.0)
@@ -260,19 +261,28 @@ def simulate_single_lap(
 def run_monte_carlo_ab(
     baseline: Dict[str, Any],
     base_flags: RaceControlFlags,
+    flagsmith_engine: Optional[FlagsmithEngine] = None,
     n_races: int = 30,
 ) -> pd.DataFrame:
     """
-    Run a 30-Race Monte Carlo A/B Experiment (15 Aggressive Undercut vs 15 Tire Whisperer Overcut)
-    against the real OpenF1 historical baseline.
+    Run a 30-Race Monte Carlo A/B Experiment across 30 unique session IDs evaluated
+    through Flagsmith's multivariate split, logging strategy_win events to Flagsmith.
     """
     laps = baseline["laps"]
     median_lap = baseline["median_lap_time"]
     total_laps = len(laps)
     records: List[Dict[str, Any]] = []
+    run_tag = random.randint(1000, 9999)
 
     for race_idx in range(n_races):
-        variant = "aggressive_undercut" if race_idx < (n_races // 2) else "tire_whisperer_overcut"
+        mc_session_id = f"mc_{baseline['session_key']}_{baseline['driver_number']}_{run_tag}_{race_idx + 1}"
+        if flagsmith_engine is not None and flagsmith_engine.is_live:
+            evaluated = flagsmith_engine.get_lap_flags(mc_session_id)
+            variant = evaluated.ai_pit_wall_strategy
+            crew_mode = evaluated.pit_crew_aggression_mode
+        else:
+            variant = "aggressive_undercut" if race_idx < (n_races // 2) else "tire_whisperer_overcut"
+            crew_mode = base_flags.pit_crew_aggression_mode
         rng = random.Random(2026 + race_idx * 37)
 
         # Stochastic race conditions
@@ -294,7 +304,7 @@ def run_monte_carlo_ab(
                 fia_safety_car_override=sc_on,
                 weather_chaos_override=rain_on,
                 ai_pit_wall_strategy=variant,
-                pit_crew_aggression_mode=base_flags.pit_crew_aggression_mode,
+                pit_crew_aggression_mode=crew_mode,
             )
 
             # Automated strategy pit logic per variant
@@ -334,12 +344,22 @@ def run_monte_carlo_ab(
             real_cum = step["real_cum_time"]
 
         final_delta = round(sim_cum - real_cum, 3)
+        beat_openf1 = final_delta < 0
+        event_logged = False
+        if beat_openf1 and flagsmith_engine is not None and flagsmith_engine.is_live:
+            event_logged = flagsmith_engine.track_strategy_win(
+                session_id=mc_session_id,
+                time_saved_seconds=abs(final_delta),
+                strategy_variant=variant,
+            )
         records.append(
             {
                 "race_id": race_idx + 1,
+                "session_id": mc_session_id,
                 "variant": variant,
                 "final_delta_s": final_delta,
-                "beat_openf1": final_delta < 0,
+                "beat_openf1": beat_openf1,
+                "event_logged": event_logged,
                 "sim_total_s": round(sim_cum, 2),
                 "real_total_s": round(real_cum, 2),
             }
@@ -361,6 +381,7 @@ def reset_simulation(starting_compound: str = "MEDIUM") -> None:
     st.session_state.radio_feed = []
     st.session_state.win_tracked = False
     st.session_state.mc_results = None
+    st.session_state.last_flag_snapshot = None
 
 
 if "sim_lap_idx" not in st.session_state:
@@ -420,8 +441,10 @@ with st.sidebar:
     st.caption(
         f"OpenF1: `{base_src.upper()}` | "
         f"Flagsmith: `{'LIVE' if flagsmith_engine.is_live else 'LOCAL DEFAULT'}` | "
-        f"Gemini 2.5 Flash: `{'LIVE' if gemini_engineer.is_live else 'FALLBACK'}`"
+        f"Gemini: `{'LIVE' if gemini_engineer.is_live else 'FALLBACK'}`"
     )
+    if flagsmith_engine.last_error:
+        st.warning(f"Flagsmith Notice: {flagsmith_engine.last_error}")
 
     override_mode = st.checkbox("Local Sandbox Overrides", value=not flagsmith_engine.is_live)
     local_overrides: Dict[str, Any] = {}
@@ -467,6 +490,29 @@ def advance_laps(
 
         lap_info = laps[idx]
         lap_flags = flagsmith_engine.get_lap_flags(identity_id, local_overrides=local_overrides)
+
+        # Log Flagsmith flag state changes to the chronological feed
+        prev_snapshot = st.session_state.get("last_flag_snapshot")
+        curr_snapshot = {
+            "fia_safety_car_override": lap_flags.fia_safety_car_override,
+            "weather_chaos_override": lap_flags.weather_chaos_override,
+            "ai_pit_wall_strategy": lap_flags.ai_pit_wall_strategy,
+            "pit_crew_aggression_mode": lap_flags.pit_crew_aggression_mode,
+        }
+        if prev_snapshot is not None and prev_snapshot != curr_snapshot:
+            changed = [f"{k}={curr_snapshot[k]}" for k in curr_snapshot if prev_snapshot[k] != curr_snapshot[k]]
+            st.session_state.radio_feed.insert(
+                0,
+                {
+                    "lap": lap_info["lap_number"],
+                    "call": "FLAGSMITH",
+                    "recommended_compound": st.session_state.sim_compound,
+                    "rationale": "Flagsmith live state change: " + ", ".join(changed),
+                    "source": "flagsmith",
+                    "pitted": False,
+                },
+            )
+        st.session_state.last_flag_snapshot = curr_snapshot
 
         # Determine if AI auto-pit should trigger
         do_pit = pit_on_first and (step_i == 0)
@@ -540,7 +586,7 @@ latest_row = st.session_state.sim_history[-1] if st.session_state.sim_history el
 track_rain = current_flags.weather_chaos_override or (
     latest_row["rain_active"] if latest_row else False
 )
-track_temp = (
+track_temp = current_flags.override_track_temp or (
     baseline["laps"][min(current_lap_num, total_laps - 1)]["track_temperature"]
     if baseline["laps"]
     else 30.0
@@ -629,8 +675,13 @@ with ctrl_col4:
         st.rerun()
 
 with ctrl_col5:
-    if st.button("🧪 Monte Carlo 30-Race A/B Experiment", use_container_width=True, type="primary"):
-        st.session_state.mc_results = run_monte_carlo_ab(baseline, current_flags, n_races=30)
+    if st.button("🧪 Run 30-Race Monte Carlo A/B Experiment", use_container_width=True, type="primary"):
+        st.session_state.mc_results = run_monte_carlo_ab(
+            baseline,
+            current_flags,
+            flagsmith_engine=flagsmith_engine,
+            n_races=30,
+        )
 
 with ctrl_col6:
     if st.button("🔄 Reset Race", use_container_width=True):
@@ -772,6 +823,9 @@ if st.session_state.mc_results is not None:
     st.divider()
     st.subheader("🧪 Monte Carlo 30-Race A/B Experiment: Flagsmith Strategy Comparison")
     mc_df: pd.DataFrame = st.session_state.mc_results
+    logged_count = int(mc_df["event_logged"].sum()) if "event_logged" in mc_df.columns else 0
+    if logged_count > 0:
+        st.caption(f"Logged `{logged_count}` `strategy_win` conversion events to Flagsmith Analytics.")
 
     summary = (
         mc_df.groupby("variant")
